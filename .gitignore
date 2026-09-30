@@ -1,0 +1,24 @@
+# --- Dados gerados pelo pipeline (reproduzíveis rodando executar_tudo.py) ---
+pipeline/dados/*
+!pipeline/dados/series_provas.csv
+# series_provas.csv é curadoria manual e FAZ PARTE do projeto.
+# pipeline/dados/ids/ contém nomes de atletas: nunca versionar.
+
+# --- Dataset público: publicado no Kaggle, não no GitHub ---
+kaggle_dataset/*.csv
+
+# --- Documentos de uso interno ---
+*.docx
+~$*
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# --- Sistema ---
+.DS_Store
+Thumbs.db
+desktop.ini
