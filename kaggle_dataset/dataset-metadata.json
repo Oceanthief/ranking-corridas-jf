@@ -1,0 +1,218 @@
+{
+  "title": "Juiz de Fora Street Running Ranking 2022-2026",
+  "subtitle": "48k race results, 50 races, 17k pseudonymized athletes from public PDFs",
+  "id": "ramostherunning/juiz-de-fora-street-running-ranking",
+  "licenses": [
+    {
+      "name": "CC-BY-SA-4.0"
+    }
+  ],
+  "keywords": [
+    "running",
+    "sports",
+    "brazil",
+    "tabular",
+    "data cleaning"
+  ],
+  "resources": [
+    {
+      "path": "races.csv",
+      "description": "One row per race (year + event + distance).",
+      "schema": {
+        "fields": [
+          {
+            "name": "race_id",
+            "type": "integer",
+            "description": "Race identifier"
+          },
+          {
+            "name": "year",
+            "type": "integer",
+            "description": "Race year"
+          },
+          {
+            "name": "race_date",
+            "type": "datetime",
+            "description": "Race date"
+          },
+          {
+            "name": "race_series",
+            "type": "string",
+            "description": "Standardized recurring event, to compare editions across years"
+          },
+          {
+            "name": "race_name",
+            "type": "string",
+            "description": "Race name as printed in the official PDF (Portuguese)"
+          },
+          {
+            "name": "distance_km",
+            "type": "number",
+            "description": "Official distance in km"
+          },
+          {
+            "name": "ranking_edition",
+            "type": "integer",
+            "description": "PJF Ranking edition (34 = 2022 ... 38 = 2026)"
+          },
+          {
+            "name": "result_status",
+            "type": "string",
+            "description": "OFICIAL or EXTRAOFICIAL (not yet ratified)"
+          },
+          {
+            "name": "finishers_overall",
+            "type": "integer",
+            "description": "Finishers in the overall classification"
+          },
+          {
+            "name": "finishers_pcd",
+            "type": "integer",
+            "description": "Finishers in the para-athlete (PCD) classification"
+          }
+        ]
+      }
+    },
+    {
+      "path": "results.csv",
+      "description": "One row per athlete per race. Age group stored as columns (same athletes as overall).",
+      "schema": {
+        "fields": [
+          {
+            "name": "result_id",
+            "type": "integer",
+            "description": "Result identifier"
+          },
+          {
+            "name": "race_id",
+            "type": "integer",
+            "description": "FK to races.csv"
+          },
+          {
+            "name": "athlete_id",
+            "type": "integer",
+            "description": "Pseudonymized athlete, FK to athletes.csv"
+          },
+          {
+            "name": "classification",
+            "type": "string",
+            "description": "overall or pcd (people with disabilities)"
+          },
+          {
+            "name": "sex",
+            "type": "string",
+            "description": "F or M"
+          },
+          {
+            "name": "overall_position",
+            "type": "integer",
+            "description": "Position within classification and sex"
+          },
+          {
+            "name": "age_group_min",
+            "type": "integer",
+            "description": "Official age group lower bound"
+          },
+          {
+            "name": "age_group_max",
+            "type": "integer",
+            "description": "Official age group upper bound (empty = open-ended)"
+          },
+          {
+            "name": "age_group_position",
+            "type": "integer",
+            "description": "Position within the age group"
+          },
+          {
+            "name": "city",
+            "type": "string",
+            "description": "Declared city"
+          },
+          {
+            "name": "team",
+            "type": "string",
+            "description": "Declared team (empty = none)"
+          },
+          {
+            "name": "time_seconds",
+            "type": "number",
+            "description": "Finish time in seconds - use for calculations"
+          },
+          {
+            "name": "time_hms",
+            "type": "string",
+            "description": "Finish time h:mm:ss.d (display only)"
+          },
+          {
+            "name": "pace_seconds_per_km",
+            "type": "number",
+            "description": "Pace in seconds per km = time_seconds / distance_km - use for calculations"
+          },
+          {
+            "name": "pace_min_km",
+            "type": "string",
+            "description": "Pace m:ss per km, base 60 (display only)"
+          },
+          {
+            "name": "pace_suspect",
+            "type": "boolean",
+            "description": "True if faster than 2:30/km (physically impossible, source typo)"
+          },
+          {
+            "name": "athlete_id_ambiguous",
+            "type": "boolean",
+            "description": "True if the result could not be safely assigned to one athlete"
+          }
+        ]
+      }
+    },
+    {
+      "path": "athletes.csv",
+      "description": "One row per identified athlete (no names published).",
+      "schema": {
+        "fields": [
+          {
+            "name": "athlete_id",
+            "type": "integer",
+            "description": "Pseudonymized athlete identifier"
+          },
+          {
+            "name": "sex",
+            "type": "string",
+            "description": "F or M"
+          },
+          {
+            "name": "birth_year_estimated",
+            "type": "integer",
+            "description": "Birth year estimated from official age groups (about +/-2 years)"
+          },
+          {
+            "name": "main_city",
+            "type": "string",
+            "description": "Most frequent declared city"
+          },
+          {
+            "name": "races_count",
+            "type": "integer",
+            "description": "Number of races in the period"
+          },
+          {
+            "name": "first_year",
+            "type": "integer",
+            "description": "First year with a result"
+          },
+          {
+            "name": "last_year",
+            "type": "integer",
+            "description": "Last year with a result"
+          },
+          {
+            "name": "split_from_namesake",
+            "type": "boolean",
+            "description": "True if the same name was split into more than one person"
+          }
+        ]
+      }
+    }
+  ]
+}
