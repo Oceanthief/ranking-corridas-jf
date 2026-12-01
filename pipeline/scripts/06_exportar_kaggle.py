@@ -1,5 +1,5 @@
 """
-Ranking PJF — Etapa 7: exporta o dataset PÚBLICO para o Kaggle.
+Ranking PJF — Etapa 6: exporta o dataset PÚBLICO para o Kaggle.
 
 Diferença para o Excel (05): este é o dataset que vai para a internet, então
   - NÃO publica nome do atleta nem nº de peito (pseudonimização: fica só o athlete_id)

@@ -1,6 +1,10 @@
-requests>=2.31
-beautifulsoup4>=4.12
-pandas>=2.2
-pdfplumber>=0.11
-duckdb>=1.0
-openpyxl>=3.1
+# Faixas testadas. O teto evita que uma versão nova, com mudança incompatível, entre
+# sozinha numa instalação nova (já aconteceu: o DuckDB 2.0 quebrou o script 05).
+# pdfplumber fica preso na 0.11: outra versão pode mudar a posição das palavras e,
+# com ela, a leitura dos PDFs.
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+pandas>=2.2,<4
+pdfplumber>=0.11,<0.12
+duckdb>=1.0,<3
+openpyxl>=3.1,<4

@@ -1,5 +1,5 @@
 """
-Ranking PJF — Etapa 3: parser dos PDFs de resultado.
+Ranking PJF — Etapa 2: parser dos PDFs de resultado.
 
 Ideia central: o texto corrido do PDF junta as colunas ("SÃO JOÃO NEPOMUCENO NATIVOS"),
 então usamos a POSIÇÃO HORIZONTAL de cada palavra:
@@ -24,13 +24,15 @@ from pathlib import Path
 import pandas as pd
 import pdfplumber
 
-PARSER_VERSAO = "2026-09-28"  # mude ao alterar o parser: invalida o cache e relê tudo
+PARSER_VERSAO = "2026-12-01"  # mude ao alterar o parser: invalida o cache e relê tudo
 
 GAP_BLOCO = 8          # pontos: espaço entre palavras maior que isso = outro bloco
 TOL_LINHA = 3          # pontos: palavras com 'top' tão próximo estão na mesma linha
 
 RE_POS = re.compile(r"^(\d+)º$")
 RE_TEMPO = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?(\.\d+)?$")
+# Palavra com cara de tempo, mesmo com erro de digitação ("27:21.4", "1:02::37.8", "51:25:3")
+RE_PARECE_TEMPO = re.compile(r"^\d{1,2}:\d{2}[\d:.]*$")
 RE_TITULO = re.compile(r"RESULTADO\s+(?P<status>[\w\s]+?)\s+-\s+(?P<tipo>.+?)\s+-\s+(?P<dist>[\d.,]+)\s*KM", re.I)
 RE_DATA = re.compile(r"^\d{2}/\d{2}/\d{4}$")
 RE_RANKING = re.compile(r"(\d+)º\s+RANKING", re.I)
@@ -48,13 +50,17 @@ def agrupar_linhas(palavras):
 
 
 def blocos(linha):
+    """Junta palavras vizinhas em blocos ("JUIZ DE FORA"). Um tempo é sempre um bloco
+    próprio: quando o nome da equipe é longo, ele termina a menos de GAP_BLOCO do tempo,
+    e o tempo era engolido pela equipe ("...UNIMED JF 27:21.4"), deixando o atleta sem tempo."""
     out = []
     for w in linha:
-        if out and w["x0"] - out[-1]["x1"] <= GAP_BLOCO:
+        isolado = bool(RE_PARECE_TEMPO.match(w["text"]))
+        if out and not isolado and not out[-1]["isolado"] and w["x0"] - out[-1]["x1"] <= GAP_BLOCO:
             out[-1]["texto"] += " " + w["text"]
             out[-1]["x1"] = w["x1"]
         else:
-            out.append({"texto": w["text"], "x0": w["x0"], "x1": w["x1"]})
+            out.append({"texto": w["text"], "x0": w["x0"], "x1": w["x1"], "isolado": isolado})
     return out
 
 
@@ -132,6 +138,14 @@ def validar(df: pd.DataFrame) -> list[str]:
     alertas = []
     if df.empty:
         return ["nenhuma linha extraída"]
+    # Tabelas de equipes dentro dos PDFs de PCD (têm pontos, mas não têm tempo) ficam fora
+    # das checagens: elas são descartadas no 03 e só geravam alertas falsos, que escondiam
+    # os verdadeiros.
+    if "pontos" in df:
+        sem_tempo = df["tempo"].isna() if "tempo" in df else True
+        df = df[~(df["pontos"].notna() & sem_tempo)]
+        if df.empty:
+            return []
     if "tempo" in df and (inval := (~df["tempo"].fillna("").str.match(RE_TEMPO.pattern))).any():
         alertas.append(f"{inval.sum()} tempos fora do formato")
     if "peito" in df and (~df["peito"].fillna("").str.fullmatch(r"\d+")).any():
