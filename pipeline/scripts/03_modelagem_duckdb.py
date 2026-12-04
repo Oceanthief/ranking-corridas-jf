@@ -1,28 +1,40 @@
 """
-Ranking PJF — Etapa 4: limpeza, padronização e carga no DuckDB.
+Ranking PJF — Etapa 3: limpeza, padronização e carga no DuckDB.
 
 Entrada : dados/processado/resultados_brutos.csv   (saída do 02_parser_pdf.py)
+          dados/catalogo.csv                       (saída do 01: conferência site x banco)
 Saída   : dados/ranking_pjf.duckdb  com as tabelas
             dim_prova      -> 1 linha por prova (ano + prova + distância)
             fato_resultado -> 1 linha por atleta por prova (Geral + PCD)
-          dados/processado/qualidade.csv -> tudo o que foi corrigido ou descartado
+          dados/processado/qualidade.csv -> tudo o que foi corrigido, descartado ou precisa de conferência
 
 IDs ESTÁVEIS (dados/ids/): prova_id e resultado_id ficam registrados e são reaproveitados
 em toda execução. Prova nova ganha o próximo número; nada antigo é renumerado.
-TRAVA: se uma prova que já estava no banco não aparecer nos dados novos, o script PARA
-(para não apagar dados por causa de uma falha de leitura). Use --permitir-remocao só se
-a remoção for intencional (ex.: a PJF corrigiu o nome da prova).
 
-Decisões de modelagem (explicadas no README):
+TRAVAS (o script PARA em vez de gravar dados incompletos):
+  - prova que já estava no banco e não aparece nos dados novos. Use --permitir-remocao só
+    se a remoção for intencional (ex.: a PJF corrigiu o nome da prova);
+  - prova listada no site, com o PDF do Geral baixado, que não gerou nenhum resultado. Se
+    for erro da fonte (ex.: o link do site leva aos PDFs de outra prova), registre o caso
+    em dados/excecoes_catalogo.csv, com o motivo.
+
+BANCO NOVO À PARTE: pelo executar_tudo.py, o banco é montado num arquivo novo
+(variável RANKING_BANCO_DESTINO) e só substitui o atual no fim do 04. Se algo falhar no
+meio, o banco atual fica intacto. Rodando este script sozinho, ele grava direto no
+dados/ranking_pjf.duckdb.
+
+Decisões de modelagem (explicadas em docs/decisoes.md):
   1. GERAL é a base. FAIXA ETÁRIA traz os MESMOS atletas e tempos (99,98% batem),
      só acrescenta a faixa. Então ela vira uma COLUNA, não linhas novas.
   2. PCD é uma classificação separada (atletas não aparecem no Geral) -> entra como linhas.
-  3. Se existe resultado OFICIAL, o EXTRAOFICIAL da mesma prova é descartado.
+  3. OFICIAL substitui o EXTRAOFICIAL da mesma prova, classificação e sexo.
   4. Equipes (linhas com pontos e sem tempo) ficam fora nesta fase.
 
 Instalar: pip install duckdb pandas
 """
+import io
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -33,12 +45,18 @@ import pandas as pd
 
 PASTA = Path("dados")
 ENTRADA = PASTA / "processado" / "resultados_brutos.csv"
-BANCO = PASTA / "ranking_pjf.duckdb"
+CATALOGO = PASTA / "catalogo.csv"
+PASTA_PDFS = PASTA / "raw" / "pdfs"
+BANCO = PASTA / "ranking_pjf.duckdb"      # banco atual: base das conferências
+DESTINO = Path(os.environ.get("RANKING_BANCO_DESTINO") or BANCO)  # onde o banco novo é gravado
 PASTA_IDS = PASTA / "ids"
 REG_PROVAS = PASTA_IDS / "provas.csv"          # (prova_id, ano, prova_nome, distancia_km)
 REG_RESULTADOS = PASTA_IDS / "resultados.csv"  # (resultado_id, chave)
 CONTADORES = PASTA_IDS / "contadores.json"     # próximos IDs: nunca reutiliza número
+ARQ_SERIES = PASTA / "series_provas.csv"
+ARQ_EXCECOES = PASTA / "excecoes_catalogo.csv"  # provas do site sem resultado, com o motivo
 PERMITIR_REMOCAO = "--permitir-remocao" in sys.argv
+SECOES_ALVO = ("FAIXA", "GERAL", "PCD")  # as mesmas seções que o 02 lê
 
 problemas = []  # log de qualidade: tudo que for corrigido/descartado vem para cá
 
@@ -110,8 +128,138 @@ def sexo(cat, tipo_pdf):
     return None
 
 
+def ler_curadoria(arq: Path):
+    """Lê um CSV editado à mão (às vezes no Excel pt-BR: ';' e acentos em latin-1).
+    Devolve também o separador, para regravar no mesmo formato e o diff no Git
+    mostrar só as linhas que mudaram."""
+    try:
+        texto = arq.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        texto = arq.read_text(encoding="latin-1")
+    primeira = texto.splitlines()[0] if texto else ""
+    sep = ";" if primeira.count(";") >= primeira.count(",") else ","
+    return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str), sep
+
+
+# ---------------------------------------------------------------- oficial x extraoficial
+def descartar_extraoficiais(df):
+    """OFICIAL substitui o EXTRAOFICIAL da mesma prova, classificação e SEXO.
+    Por sexo porque a PJF pode homologar o feminino antes do masculino: até sair o oficial
+    do masculino, o extraoficial dele continua valendo. Linhas sem sexo identificado
+    (PDF de PCD sem divisão por sexo) seguem a regra da classificação inteira.
+    Devolve (mantidas, descartadas)."""
+    eh_oficial = df.assign(_of=df["pdf_status"].eq("OFICIAL"))
+    prova_tipo = ["ano", "prova_nome", "distancia_km", "tipo"]
+    por_sexo = eh_oficial.groupby(prova_tipo + ["sexo"], dropna=False)["_of"].transform("any")
+    por_tipo = eh_oficial.groupby(prova_tipo, dropna=False)["_of"].transform("any")
+    tem_oficial = por_sexo.where(df["sexo"].notna(), por_tipo).astype(bool)
+    descartar = df["pdf_status"].ne("OFICIAL") & tem_oficial
+    return df[~descartar].copy(), df[descartar]
+
+
+def status_da_prova(status):
+    """A prova só é OFICIAL quando todas as suas listas são oficiais."""
+    return "OFICIAL" if status.eq("OFICIAL").all() else "EXTRAOFICIAL"
+
+
+# ---------------------------------------------------------------- site x banco
+# Palavras que não distinguem uma prova de outra (várias têm "NIGHT RUN", "SOLIDÁRIA"...)
+GENERICAS = {"CORRIDA", "PROVA", "RUA", "RUSTICA", "SOLIDARIA", "CAMINHADA", "NIGHT", "RUN",
+             "JUIZ", "FORA", "RESULTADO", "EXTRA", "OFICIAL", "DOS", "DAS"}
+
+
+def chave_titulo(texto):
+    """'10ª Corrida ... - Atualizado em 19/09/2022' -> '10A CORRIDA ...' (sem a atualização)"""
+    return re.sub(r"\s*-?\s*ATUALIZADO\b.*$", "", sem_acento(texto)).strip()
+
+
+def palavras_chave(texto):
+    return {p for p in re.findall(r"[A-Z]{3,}", chave_titulo(texto)) if p not in GENERICAS}
+
+
+def titulo_confere(titulo_site, titulo_pdf):
+    """O título dentro do PDF é da prova anunciada no site? Sem palavras que distingam a
+    prova, considera que sim: o objetivo é pegar o PDF trocado, não criar alarme falso."""
+    a, b = palavras_chave(titulo_site), palavras_chave(titulo_pdf)
+    return not a or not b or bool(a & b)
+
+
+def filtrar(df, condicoes):
+    """df filtrado por uma lista de booleanos (funciona também com df vazio)."""
+    return df[pd.Series(list(condicoes), index=df.index, dtype=bool)]
+
+
+def pdfs_com_titulo_trocado(df):
+    """Um registro por PDF cujo título interno não bate com o cabeçalho do site."""
+    pdfs = df.drop_duplicates("arquivo")[["ano", "prova_site", "pdf_prova", "arquivo"]]
+    return filtrar(pdfs, (not titulo_confere(s, p) for s, p in
+                          zip(pdfs["prova_site"].fillna(""), pdfs["pdf_prova"].fillna(""))))
+
+
+def provas_do_site_sem_resultado(catalogo, arquivos_no_banco, arquivos_em_disco):
+    """Cabeçalhos de prova do site que têm PDF do Geral baixado, mas nenhum resultado entre
+    os arquivos que chegaram ao banco. Devolve (ano, prova_site, chave), um por prova."""
+    cat = catalogo.assign(secao=catalogo["secao"].fillna("").str.upper())
+    cat = cat[cat["secao"].str.contains("|".join(SECOES_ALVO))].copy()
+    cat["chave"] = cat["prova"].fillna("").map(chave_titulo)
+    no_banco = set(zip(cat.loc[cat["arquivo"].isin(arquivos_no_banco), "ano"],
+                       cat.loc[cat["arquivo"].isin(arquivos_no_banco), "chave"]))
+    geral = cat[cat["secao"].str.contains("GERAL") & cat["arquivo"].isin(arquivos_em_disco)]
+    faltando = filtrar(geral, (k not in no_banco for k in zip(geral["ano"], geral["chave"])))
+    return (faltando.drop_duplicates(["ano", "chave"])
+            .rename(columns={"prova": "prova_site"})[["ano", "prova_site", "chave"]]
+            .reset_index(drop=True))
+
+
+def ler_excecoes():
+    if not ARQ_EXCECOES.exists():
+        return pd.DataFrame(columns=["ano", "prova_site", "motivo", "chave"])
+    ex, _ = ler_curadoria(ARQ_EXCECOES)
+    ex["ano"] = ex["ano"].astype(int)
+    ex["chave"] = ex["prova_site"].map(chave_titulo)
+    return ex
+
+
+def registrar_pdfs_trocados(df):
+    trocados = pdfs_com_titulo_trocado(df)
+    if len(trocados):
+        print(f"\n⚠ {len(trocados)} PDF(s) com o título de outra prova (o link do site leva ao PDF errado):")
+        print(trocados[["ano", "prova_site", "pdf_prova", "arquivo"]].to_string(index=False))
+        problemas.append(trocados.assign(motivo="PDF com título de outra prova", acao="conferir",
+                                         atleta=None, tempo=None))
+
+
+def conferir_provas_do_site(arquivos_no_banco):
+    """TRAVA: toda prova do site com PDF do Geral baixado precisa gerar resultados, ou estar
+    documentada em excecoes_catalogo.csv. Sem isso, uma prova inteira sumia em silêncio."""
+    if not CATALOGO.exists():
+        print(f"Aviso: {CATALOGO} não encontrado, conferência site x banco pulada.")
+        return
+    catalogo = pd.read_csv(CATALOGO, encoding="utf-8-sig")
+    em_disco = {f.name for f in PASTA_PDFS.rglob("*.pdf")}
+    faltando = provas_do_site_sem_resultado(catalogo, arquivos_no_banco, em_disco)
+    ex = ler_excecoes()
+    chaves_ex = set(zip(ex["ano"], ex["chave"]))
+    chaves_faltando = set(zip(faltando["ano"], faltando["chave"]))
+    novas = filtrar(faltando, (k not in chaves_ex for k in zip(faltando["ano"], faltando["chave"])))
+    obsoletas = filtrar(ex, (k not in chaves_faltando for k in zip(ex["ano"], ex["chave"])))
+
+    if n := len(faltando) - len(novas):
+        print(f"Provas do site sem resultado, documentadas em {ARQ_EXCECOES.name}: {n}")
+    if len(obsoletas):
+        print(f"Aviso: {len(obsoletas)} exceção(ões) em {ARQ_EXCECOES.name} não são mais necessárias "
+              f"(a prova agora tem resultados). Pode apagar:")
+        print(obsoletas[["ano", "prova_site"]].to_string(index=False))
+    if len(novas):
+        print(f"\n⚠ {len(novas)} prova(s) do site com o PDF do Geral baixado, mas SEM nenhum resultado:")
+        print(novas[["ano", "prova_site"]].to_string(index=False))
+        raise SystemExit(
+            "\nParado para nenhuma prova sumir em silêncio. Confira os PDFs dessa prova (o aviso de "
+            "'título de outra prova', se houver, costuma explicar).\nSe for erro da fonte, registre "
+            f"em {ARQ_EXCECOES} uma linha com: ano;prova_site;motivo")
+
+
 # ---------------------------------------------------------------- séries de provas
-ARQ_SERIES = PASTA / "series_provas.csv"
 # Casos que a regra automática não resolve: decisão humana, registrada no código
 AJUSTES_SERIE = {
     "BAHAMAS NIGHT RUN": "CORRIDA BAHAMAS NIGHT RUN",
@@ -140,12 +288,9 @@ def sugerir_serie(nome):
 def aplicar_series(dim):
     """Lê o de-para revisado por você. Provas novas entram com sugestão e aviso."""
     chave = ["ano", "prova_nome", "distancia_km"]
+    sep = ";"
     if ARQ_SERIES.exists():
-        # Tolerante ao Excel pt-BR: separador ';', vírgula decimal e acentos em latin-1
-        try:
-            mapa = pd.read_csv(ARQ_SERIES, encoding="utf-8-sig", sep=None, engine="python", dtype=str)
-        except UnicodeDecodeError:
-            mapa = pd.read_csv(ARQ_SERIES, encoding="latin-1", sep=None, engine="python", dtype=str)
+        mapa, sep = ler_curadoria(ARQ_SERIES)
         mapa["ano"] = mapa["ano"].astype(int)
         mapa["distancia_km"] = mapa["distancia_km"].str.replace(",", ".").astype(float)
         mapa["prova_nome"] = mapa["prova_nome"].str.strip()
@@ -160,7 +305,7 @@ def aplicar_series(dim):
             mapa,
             dim.loc[novas, chave + ["serie"]].assign(revisado="NAO"),
         ])
-        novo_mapa.to_csv(ARQ_SERIES, index=False, encoding="utf-8-sig")
+        novo_mapa.to_csv(ARQ_SERIES, index=False, sep=sep, encoding="utf-8-sig")
         print(f"ATENÇÃO: {novas.sum()} prova(s) nova(s) com série sugerida automaticamente:")
         print(dim.loc[novas, ["ano", "prova_nome", "distancia_km", "serie"]].to_string(index=False))
         print(f"Revise {ARQ_SERIES} e marque revisado=SIM.")
@@ -277,133 +422,146 @@ def ids_resultados(fato):
     return fato.drop(columns="chave")
 
 
-# ---------------------------------------------------------------- 1. carga
-df = pd.read_csv(ENTRADA, dtype=str, encoding="utf-8-sig")
-df["ano"] = df["ano"].astype(int)
-print(f"Linhas brutas: {len(df):,}")
+# ---------------------------------------------------------------- execução
+def main():
+    # ------------------------------------------------------------ 1. carga
+    df = pd.read_csv(ENTRADA, dtype=str, encoding="utf-8-sig")
+    df["ano"] = df["ano"].astype(int)
+    print(f"Linhas brutas: {len(df):,}")
 
-# ---------------------------------------------------------------- 2. só resultados individuais
-eh_equipe = df["pontos"].notna() & df["tempo"].isna()
-registrar(df[eh_equipe], "ranking de equipes", "fora do escopo")
-df = df[~eh_equipe].copy()
+    # ------------------------------------------------------------ 2. só resultados individuais
+    eh_equipe = df["pontos"].notna() & df["tempo"].isna()
+    registrar(df[eh_equipe], "ranking de equipes", "fora do escopo")
+    df = df[~eh_equipe].copy()
 
-df["tipo"] = df["pdf_tipo_resultado"].map(tipo_resultado)
-df["distancia_km"] = df["pdf_distancia_km"].astype(float)
-df["prova_nome"] = df["pdf_prova"].str.strip().str.upper()
+    df["tipo"] = df["pdf_tipo_resultado"].map(tipo_resultado)
+    df["distancia_km"] = df["pdf_distancia_km"].astype(float)
+    df["prova_nome"] = df["pdf_prova"].str.strip().str.upper()
+    # o sexo vem antes do passo 3: a troca extraoficial -> oficial é feita por sexo
+    df["sexo"] = [sexo(c, t) for c, t in zip(df["categoria"], df["pdf_tipo_resultado"])]
 
-# ---------------------------------------------------------------- 3. OFICIAL vence EXTRAOFICIAL
-chave_prova = ["ano", "prova_nome", "distancia_km"]
-tem_oficial = (
-    df.assign(of=df["pdf_status"].eq("OFICIAL"))
-    .groupby(chave_prova + ["tipo"])["of"].transform("any")
-)
-descartar = df["pdf_status"].ne("OFICIAL") & tem_oficial
-registrar(df[descartar], "extraoficial com versão oficial publicada", "descartado")
-df = df[~descartar].copy()
+    # ------------------------------------------------------------ 2b. o PDF é da prova do site?
+    registrar_pdfs_trocados(df)
 
-# ---------------------------------------------------------------- 4. limpeza de campos
-corr = df["tempo"].map(corrigir_tempo)
-df["tempo"] = corr.str[0]
-foi = corr.str[1]
-registrar(df[foi & df["tempo"].notna()], "tempo com erro de digitação", "corrigido")
-registrar(df[foi & df["tempo"].isna()], "tempo irrecuperável", "tempo nulo")
-df["tempo_seg"] = df["tempo"].map(segundos)
+    # ------------------------------------------------------------ 3. OFICIAL vence EXTRAOFICIAL
+    chave_prova = ["ano", "prova_nome", "distancia_km"]
+    df, descartados = descartar_extraoficiais(df)
+    registrar(descartados, "extraoficial com versão oficial publicada", "descartado")
 
-df["sexo"] = [sexo(c, t) for c, t in zip(df["categoria"], df["pdf_tipo_resultado"])]
-registrar(df[df["sexo"].isna()], "sexo não identificado no PDF", "mantido com sexo nulo")
+    # ------------------------------------------------------------ 3b. nenhuma prova some em silêncio
+    conferir_provas_do_site(set(df.loc[df["tipo"].isin(["GERAL", "PCD"]), "arquivo"]))
 
-for col in ("atleta", "cidade", "equipe"):
-    df[col] = df[col].str.strip().replace({"-": None, "": None})
-df["atleta_norm"] = df["atleta"].map(sem_acento)  # base para o futuro cruzamento de atletas
-df["peito"] = pd.to_numeric(df["peito"], errors="coerce").astype("Int64")
-df["posicao"] = pd.to_numeric(df["posicao"], errors="coerce").astype("Int64")
+    # ------------------------------------------------------------ 4. limpeza de campos
+    registrar(df[df["sexo"].isna()], "sexo não identificado no PDF", "mantido com sexo nulo")
+    registrar(df[df["tempo"].isna()], "tempo ausente no PDF", "tempo nulo")
+    corr = df["tempo"].map(corrigir_tempo)
+    df["tempo"] = corr.str[0]
+    foi = corr.str[1].astype(bool)
+    registrar(df[foi & df["tempo"].notna()], "tempo com erro de digitação", "corrigido")
+    registrar(df[foi & df["tempo"].isna()], "tempo irrecuperável", "tempo nulo")
+    df["tempo_seg"] = df["tempo"].map(segundos)
 
-# ---------------------------------------------------------------- 5. dim_prova
-df["data"] = pd.to_datetime(df["pdf_data"], format="%d/%m/%Y", errors="coerce")
-dim_prova = (
-    df.groupby(chave_prova, as_index=False)
-    .agg(data=("data", "min"), edicao_ranking=("pdf_ranking", lambda s: int(float(s.iloc[0]))),
-         status=("pdf_status", "first"))
-    .sort_values(["data", "distancia_km"])
-    .reset_index(drop=True)
-)
-semear_do_banco()
-dim_prova = ids_provas(dim_prova)
-dim_prova = aplicar_series(dim_prova)
-dim_prova = dim_prova[["prova_id"] + [c for c in dim_prova.columns if c != "prova_id"]]
-df = df.merge(dim_prova[["prova_id"] + chave_prova], on=chave_prova)
+    for col in ("atleta", "cidade", "equipe"):
+        df[col] = df[col].str.strip().replace({"-": None, "": None})
+    df["atleta_norm"] = df["atleta"].map(sem_acento)  # base para o cruzamento de atletas
+    df["peito"] = pd.to_numeric(df["peito"], errors="coerce").astype("Int64")
+    df["posicao"] = pd.to_numeric(df["posicao"], errors="coerce").astype("Int64")
 
-# ---------------------------------------------------------------- 6. Geral + Faixa -> uma linha
-chave_atleta = ["prova_id", "sexo", "peito", "atleta_norm"]
-geral = df[df["tipo"] == "GERAL"]
-faixa = df[df["tipo"] == "FAIXA"].copy()
-faixa[["faixa_min", "faixa_max"]] = faixa["categoria"].map(faixa_etaria).tolist()
-faixa = faixa.rename(columns={"posicao": "posicao_faixa", "categoria": "faixa_original"})
-faixa = faixa.drop_duplicates(chave_atleta)
+    # ------------------------------------------------------------ 5. dim_prova
+    df["data"] = pd.to_datetime(df["pdf_data"], format="%d/%m/%Y", errors="coerce")
+    dim_prova = (
+        df.groupby(chave_prova, as_index=False)
+        .agg(data=("data", "min"), edicao_ranking=("pdf_ranking", lambda s: int(float(s.iloc[0]))),
+             status=("pdf_status", status_da_prova))
+        .sort_values(["data", "distancia_km"])
+        .reset_index(drop=True)
+    )
+    semear_do_banco()
+    dim_prova = ids_provas(dim_prova)
+    dim_prova = aplicar_series(dim_prova)
+    dim_prova = dim_prova[["prova_id"] + [c for c in dim_prova.columns if c != "prova_id"]]
+    df = df.merge(dim_prova[["prova_id"] + chave_prova], on=chave_prova)
 
-fato_geral = geral.merge(
-    faixa[chave_atleta + ["faixa_min", "faixa_max", "faixa_original", "posicao_faixa"]],
-    on=chave_atleta, how="left", indicator=True,
-)
-registrar(fato_geral[fato_geral["_merge"] == "left_only"],
-          "atleta do Geral sem faixa etária correspondente", "mantido sem faixa")
-fato_geral = fato_geral.drop(columns="_merge").rename(columns={"posicao": "posicao_geral"})
+    # ------------------------------------------------------------ 6. Geral + Faixa -> uma linha
+    chave_atleta = ["prova_id", "sexo", "peito", "atleta_norm"]
+    geral = df[df["tipo"] == "GERAL"]
+    faixa = df[df["tipo"] == "FAIXA"].copy()
+    faixa[["faixa_min", "faixa_max"]] = faixa["categoria"].map(faixa_etaria).tolist()
+    faixa = faixa.rename(columns={"posicao": "posicao_faixa", "categoria": "faixa_original"})
+    faixa = faixa.drop_duplicates(chave_atleta)
 
-pcd = df[df["tipo"] == "PCD"].rename(columns={"posicao": "posicao_geral"})
-fato = pd.concat([fato_geral.assign(classificacao="GERAL"), pcd.assign(classificacao="PCD")])
+    fato_geral = geral.merge(
+        faixa[chave_atleta + ["faixa_min", "faixa_max", "faixa_original", "posicao_faixa"]],
+        on=chave_atleta, how="left", indicator=True,
+    )
+    registrar(fato_geral[fato_geral["_merge"] == "left_only"],
+              "atleta do Geral sem faixa etária correspondente", "mantido sem faixa")
+    fato_geral = fato_geral.drop(columns="_merge").rename(columns={"posicao": "posicao_geral"})
 
-dup = fato.duplicated(["prova_id", "classificacao", "sexo", "peito", "atleta_norm"])
-registrar(fato[dup], "linha duplicada", "descartado")
-fato = fato[~dup]
+    pcd = df[df["tipo"] == "PCD"].rename(columns={"posicao": "posicao_geral"})
+    fato = pd.concat([fato_geral.assign(classificacao="GERAL"), pcd.assign(classificacao="PCD")])
 
-colunas = ["prova_id", "classificacao", "sexo", "posicao_geral", "atleta", "atleta_norm",
-           "cidade", "equipe", "peito", "tempo", "tempo_seg", "faixa_min", "faixa_max",
-           "posicao_faixa", "faixa_original", "arquivo"]
-fato = fato[colunas].reset_index(drop=True)
-fato = ids_resultados(fato)
-fato = fato[["resultado_id"] + colunas].sort_values("resultado_id").reset_index(drop=True)
+    dup = fato.duplicated(["prova_id", "classificacao", "sexo", "peito", "atleta_norm"])
+    registrar(fato[dup], "linha duplicada", "descartado")
+    fato = fato[~dup]
 
-# ---------------------------------------------------------------- 6b. conferência com o banco anterior
-if BANCO.exists():
-    with duckdb.connect(str(BANCO), read_only=True) as con:
-        if "fato_resultado" in {t[0] for t in con.sql("SHOW TABLES").fetchall()}:
-            antes = con.sql("SELECT prova_id, count(*) n FROM fato_resultado GROUP BY 1").df()
-            depois = fato.groupby("prova_id").size().rename("n_novo").reset_index()
-            cmp = antes.merge(depois, on="prova_id", how="left").fillna({"n_novo": 0})
-            caiu = cmp[cmp["n_novo"] < cmp["n"] * 0.98]
-            if len(caiu):
-                print("\n⚠ Provas com MENOS resultados que no banco anterior (confira os PDFs):")
-                print(caiu.merge(dim_prova[["prova_id", "prova_nome"]], on="prova_id").to_string(index=False))
+    colunas = ["prova_id", "classificacao", "sexo", "posicao_geral", "atleta", "atleta_norm",
+               "cidade", "equipe", "peito", "tempo", "tempo_seg", "faixa_min", "faixa_max",
+               "posicao_faixa", "faixa_original", "arquivo"]
+    fato = fato[colunas].reset_index(drop=True)
+    fato = ids_resultados(fato)
+    fato = fato[["resultado_id"] + colunas].sort_values("resultado_id").reset_index(drop=True)
 
-# ---------------------------------------------------------------- 7. grava
-with duckdb.connect(str(BANCO)) as con:
-    # register() com nomes distintos: evita o DuckDB ler a tabela antiga do banco
-    # em vez do DataFrame quando os nomes coincidem
-    con.register("df_dim_prova", dim_prova)
-    con.register("df_fato", fato)
-    con.execute("CREATE OR REPLACE TABLE dim_prova AS SELECT * FROM df_dim_prova")
-    con.execute("CREATE OR REPLACE TABLE fato_resultado AS SELECT * FROM df_fato")
-    con.execute("""
-        CREATE OR REPLACE VIEW vw_resultados AS
-        SELECT p.ano, p.data, p.serie, p.prova_nome, p.distancia_km, p.status,
-               f.* EXCLUDE (arquivo),
-               -- pace em SEGUNDOS por km: número para cálculo (média, ranking, gráfico).
-               -- Nunca em minutos decimais: 5.28 min/km parece 5'28" mas é 5'17".
-               ROUND(f.tempo_seg / p.distancia_km, 1) AS pace_seg_km,
-               -- texto m:ss só para leitura humana
-               printf('%d:%02d', (f.tempo_seg / p.distancia_km)::INT // 60,
-                                 (f.tempo_seg / p.distancia_km)::INT % 60) AS pace_mmss,
-               -- mais rápido que ~2:37/km (recorde mundial dos 10 km) = erro na fonte
-               (f.tempo_seg / p.distancia_km) < 150 AS pace_suspeito
-        FROM fato_resultado f JOIN dim_prova p USING (prova_id)
-    """)
+    # ------------------------------------------------------------ 6b. conferência com o banco atual
+    if BANCO.exists():
+        with duckdb.connect(str(BANCO), read_only=True) as con:
+            if "fato_resultado" in {t[0] for t in con.sql("SHOW TABLES").fetchall()}:
+                antes = con.sql("SELECT prova_id, count(*) n FROM fato_resultado GROUP BY 1").df()
+                depois = fato.groupby("prova_id").size().rename("n_novo").reset_index()
+                cmp = antes.merge(depois, on="prova_id", how="left").fillna({"n_novo": 0})
+                caiu = cmp[cmp["n_novo"] < cmp["n"] * 0.98]
+                if len(caiu):
+                    print("\n⚠ Provas com MENOS resultados que no banco anterior (confira os PDFs):")
+                    print(caiu.merge(dim_prova[["prova_id", "prova_nome"]], on="prova_id").to_string(index=False))
 
-qual = pd.concat(problemas, ignore_index=True) if problemas else pd.DataFrame()
-if not qual.empty:
-    qual[["motivo", "acao", "ano", "pdf_prova", "atleta", "tempo", "arquivo"]].to_csv(
-        PASTA / "processado" / "qualidade.csv", index=False, encoding="utf-8-sig")
+    # ------------------------------------------------------------ 7. grava
+    if DESTINO != BANCO:
+        # banco novo à parte: começa de um arquivo vazio (o DuckDB não devolve o espaço das
+        # tabelas substituídas, e o arquivo só crescia a cada atualização)
+        for arq in (DESTINO, Path(f"{DESTINO}.wal")):
+            arq.unlink(missing_ok=True)
+    with duckdb.connect(str(DESTINO)) as con:
+        # register() com nomes distintos: evita o DuckDB ler a tabela antiga do banco
+        # em vez do DataFrame quando os nomes coincidem
+        con.register("df_dim_prova", dim_prova)
+        con.register("df_fato", fato)
+        con.execute("CREATE OR REPLACE TABLE dim_prova AS SELECT * FROM df_dim_prova")
+        con.execute("CREATE OR REPLACE TABLE fato_resultado AS SELECT * FROM df_fato")
+        con.execute("""
+            CREATE OR REPLACE VIEW vw_resultados AS
+            SELECT p.ano, p.data, p.serie, p.prova_nome, p.distancia_km, p.status,
+                   f.* EXCLUDE (arquivo),
+                   -- pace em SEGUNDOS por km: número para cálculo (média, ranking, gráfico).
+                   -- Nunca em minutos decimais: 5.28 min/km parece 5'28" mas é 5'17".
+                   ROUND(f.tempo_seg / p.distancia_km, 1) AS pace_seg_km,
+                   -- texto m:ss só para leitura humana
+                   printf('%d:%02d', (f.tempo_seg / p.distancia_km)::INT // 60,
+                                     (f.tempo_seg / p.distancia_km)::INT % 60) AS pace_mmss,
+                   -- mais rápido que ~2:37/km (recorde mundial dos 10 km) = erro na fonte
+                   (f.tempo_seg / p.distancia_km) < 150 AS pace_suspeito
+            FROM fato_resultado f JOIN dim_prova p USING (prova_id)
+        """)
 
-print(f"\nProvas: {len(dim_prova)} | Resultados: {len(fato):,}")
-print(fato.groupby("classificacao").size().to_string())
-print("\nLog de qualidade:")
-print(qual.groupby(["motivo", "acao"]).size().to_string() if not qual.empty else "vazio")
+    qual = pd.concat(problemas, ignore_index=True) if problemas else pd.DataFrame()
+    if not qual.empty:
+        qual[["motivo", "acao", "ano", "pdf_prova", "atleta", "tempo", "arquivo"]].to_csv(
+            PASTA / "processado" / "qualidade.csv", index=False, encoding="utf-8-sig")
+
+    print(f"\nProvas: {len(dim_prova)} | Resultados: {len(fato):,}")
+    print(fato.groupby("classificacao").size().to_string())
+    print("\nLog de qualidade:")
+    print(qual.groupby(["motivo", "acao"]).size().to_string() if not qual.empty else "vazio")
+
+
+if __name__ == "__main__":
+    main()

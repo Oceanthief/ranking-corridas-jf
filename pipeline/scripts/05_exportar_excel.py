@@ -1,5 +1,5 @@
 """
-Ranking PJF — Etapa 6: exporta o banco para uma planilha Excel.
+Ranking PJF — Etapa 5: exporta o banco para uma planilha Excel.
 
 Entrada: dados/ranking_pjf.duckdb (depois do 03 e do 04)
 Saída  : dados/Ranking_PJF_Corridas_2022_<último ano>.xlsx
@@ -23,7 +23,9 @@ from openpyxl.utils import get_column_letter
 PASTA = Path("dados")
 BANCO = PASTA / "ranking_pjf.duckdb"
 with duckdb.connect(str(BANCO), read_only=True) as _con:
-    ANO_FINAL = _con.sql("SELECT MAX(ano) FROM dim_prova").fetchone()[0]
+    # fetchall(), e não fetchone(): no DuckDB 2.0, sql(...).fetchone() não existe e
+    # execute(...).fetchone() deixa o resultado pela metade, travando a consulta seguinte
+    ANO_FINAL = _con.execute("SELECT MAX(ano) FROM dim_prova").fetchall()[0][0]
 SAIDA = PASTA / f"Ranking_PJF_Corridas_2022_{ANO_FINAL}.xlsx"  # o nome acompanha o último ano
 
 with duckdb.connect(str(BANCO), read_only=True) as con:
@@ -107,7 +109,12 @@ def formatar(ws, larguras_max=45):
         ws.column_dimensions[get_column_letter(i)].width = min(max(largura + 2, 8), larguras_max)
 
 
-with pd.ExcelWriter(SAIDA, engine="openpyxl") as xw:
+try:
+    xw = pd.ExcelWriter(SAIDA, engine="openpyxl")
+except PermissionError:
+    raise SystemExit(f"Não consegui gravar {SAIDA}: a planilha está aberta no Excel. "
+                     "Feche e rode: python executar_tudo.py --desde 5")
+with xw:
     for nome, df in [("Resultados", resultados), ("Provas", provas),
                      ("Atletas", atletas), ("Leia-me", leia_me)]:
         df.to_excel(xw, sheet_name=nome, index=False)

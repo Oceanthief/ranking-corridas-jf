@@ -73,7 +73,7 @@ Uma linha por **atleta por prova**. Grão: `(prova_id, classificacao, sexo, atle
 - `faixa_original`: o texto da faixa como no PDF, mantido para auditoria.
 
 ### `dim_atleta` — 17.787 linhas (criada no 04)
-Uma linha por **pessoa identificada**. `nasc_estimado` é a mediana dos anos de nascimento implícitos em cada faixa etária em que o atleta apareceu.
+Uma linha por **pessoa identificada**. `nasc_estimado` é o meio do cruzamento dos intervalos de nascimento implícitos em cada faixa etária em que o atleta apareceu (30–34 em 2024 e 35–39 em 2026 → nasceu entre 1989 e 1991 → 1990). Quem só aparece em faixa aberta ("80 ou mais") é estimado perto do início dela. Vazio para quem nunca teve faixa (PCD). Ver decisão D8.
 
 ### `map_resultado_atleta` (criada no 04)
 Liga cada resultado a um atleta. É uma tabela separada, e não uma coluna na fato, para que o 04 possa ser rodado de novo sem recriar a fato. `ambiguo = true` indica homônimo sem faixa etária, que não pôde ser atribuído com segurança.

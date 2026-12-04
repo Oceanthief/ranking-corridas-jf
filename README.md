@@ -67,7 +67,9 @@ A cada prova nova publicada pela PJF, basta rodar `python executar_tudo.py` de n
 
 Proteções:
 - backup automático do banco antes de cada atualização;
+- banco novo montado à parte: só substitui o atual se as etapas 03 e 04 terminarem sem erro;
 - trava que impede provas antigas de sumirem;
+- trava que impede uma prova do site de ficar fora do banco sem explicação (erros da fonte ficam documentados em `dados/excecoes_catalogo.csv`);
 - reconferência de resultados extraoficiais;
 - relatório final do que mudou.
 
@@ -108,7 +110,8 @@ Proteções:
 │   ├── requirements.txt
 │   ├── scripts/                # 01 a 06
 │   ├── docs/                   # modelo de dados e decisões
-│   └── dados/                  # gerado localmente (fora do Git, exceto series_provas.csv)
+│   └── dados/                  # gerado localmente (fora do Git, exceto a curadoria:
+│                               #   series_provas.csv e excecoes_catalogo.csv)
 ├── kaggle_dataset/             # metadados e capa do dataset público
 ├── tests/                      # pytest
 └── .github/workflows/          # CI
